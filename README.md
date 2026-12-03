@@ -11,8 +11,8 @@ Our own screenshot loop. Tiny, local, no daemon.
 - Window-level detail: the frontmost window's title is captured when the app
   exposes it (best effort; some apps hide it).
 - When the screen is locked, no frontmost window is visible, or the keyboard
-  and mouse have been idle for more than 50 seconds, the tick logs an
-  `(away)` segment instead of bailing, so away stretches are tracked too.
+  and mouse have been idle for more than `away_seconds` (default 30), the tick
+  logs an `(away)` segment instead of bailing, so away stretches are tracked too.
 - Entries older than `retention_days` (default 30) are auto-pruned once the
   log grows past 64 KB (and on `./screenloop prune`).
 - `./screenloop audit 72` prints a weekly "where did your time go" breakdown
@@ -28,7 +28,7 @@ time, which is the part ActivityWatch logs too.
 
 - `screenloop` — the one-file CLI
 - `test_screenloop.py` — property tests (15 cases, stdlib only)
-- `config.json` — cadence (default 60s) + retention_days (default 30)
+- `config.json` — cadence (default 60s) + retention_days (default 30) + away_seconds (default 30)
 - data: `~/Library/Application Support/screenloop/` — `log.jsonl` + `.lock`
 - `~/Library/LaunchAgents/local.michael.screenloop.plist` — launchd agent
 
@@ -37,6 +37,7 @@ time, which is the part ActivityWatch logs too.
 ```bash
 ./screenloop tick           # one tick (what launchd runs)
 ./screenloop audit 72       # time breakdown, last 72 hours
+./screenloop reality        # compact "what happened today" for the agent / SuperApp
 ./screenloop status         # last tick, disk usage
 ./screenloop prune          # drop entries older than retention_days
 ./screenloop install        # load the launchd agent

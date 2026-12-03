@@ -1,1 +1,1 @@
-{"cadence_seconds": 60, "retention_days": 30}
+{"cadence_seconds": 60, "retention_days": 30, "away_seconds": 30}

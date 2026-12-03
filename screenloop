@@ -6,9 +6,11 @@
 # Subcommands:
 #   tick       one tick (called by launchd every N seconds)
 #   audit      print a time-breakdown report (hours: positional arg, default 72)
+#   reality    compact "what happened today" for the agent / SuperApp
 #   install    install the launchd agent
 #   uninstall  remove the launchd agent
 #   status     show last tick + disk usage
+#   prune      drop entries older than retention_days
 #   run        loop forever in the foreground (for testing)
 
 import fcntl
@@ -30,6 +32,7 @@ PLIST = os.path.join(HOME, "Library", "LaunchAgents", "local.michael.screenloop.
 DEFAULT_CONFIG = {
     "cadence_seconds": 60,
     "retention_days": 30,
+    "away_seconds": 30,
 }
 
 
@@ -45,6 +48,9 @@ def load_config():
             r = raw.get("retention_days")
             if isinstance(r, int) and not isinstance(r, bool) and r >= 1:
                 cfg["retention_days"] = r
+            a = raw.get("away_seconds")
+            if isinstance(a, int) and not isinstance(a, bool) and a >= 10:
+                cfg["away_seconds"] = a
     except Exception:
         pass
     return cfg
@@ -64,10 +70,15 @@ def get_frontmost():
         'tell application "System Events"\n'
         '    set frontApp to name of first application process whose frontmost is true\n'
         '    try\n'
-        '        set winTitle to name of window 1 of process frontApp\n'
+        '        set winTitle to name of front window of process frontApp\n'
         '        return frontApp & " | " & winTitle\n'
         '    on error\n'
-        '        return frontApp\n'
+        '        try\n'
+        '            set winTitle to name of window 1 of process frontApp\n'
+        '            return frontApp & " | " & winTitle\n'
+        '        on error\n'
+        '            return frontApp\n'
+        '        end try\n'
         '    end try\n'
         'end tell'
     )
@@ -207,7 +218,7 @@ def tick():
     app, win = get_frontmost()
     idle = idle_seconds()
     away = False
-    if not app or (idle is not None and idle > 50):
+    if not app or (idle is not None and idle > cfg["away_seconds"]):
         # locked screen / no frontmost window / keyboard-mouse idle:
         # still track the away stretch
         app = "(away)"
@@ -328,6 +339,76 @@ def audit(hours=72):
     return 0
 
 
+def reality():
+    """Compact today's picture for the agent / SuperApp: totals + top apps."""
+    if not os.path.exists(LOG):
+        print("no log yet")
+        return 1
+    now = now_local()
+    start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    entries = []
+    with open(LOG) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                ts = _parse_ts(obj.get("ts")) if isinstance(obj, dict) else None
+                app = obj.get("app") if isinstance(obj, dict) else None
+            except Exception:
+                ts, app = None, None
+            if ts is None or not (isinstance(app, str) and app.strip()):
+                continue
+            if ts < start_of_day:
+                continue
+            entries.append({"ts": ts, "app": app.strip(), "win": (obj.get("win") or "") if isinstance(obj, dict) else ""})
+    if not entries:
+        print("no log yet")
+        return 1
+    entries.sort(key=lambda e: e["ts"])
+    cadence = load_config()["cadence_seconds"]
+    by_app = {}
+    away_secs = 0.0
+    total_secs = 0.0
+    for i, e in enumerate(entries):
+        start = e["ts"]
+        end = entries[i + 1]["ts"] if i + 1 < len(entries) else now
+        if i + 1 == len(entries):
+            if (now - start).total_seconds() > 2 * cadence:
+                continue
+        if end <= start:
+            continue
+        secs = (end - start).total_seconds()
+        if e["app"] == "(away)":
+            away_secs += secs
+        else:
+            by_app[e["app"]] = by_app.get(e["app"], 0.0) + secs
+        total_secs += secs
+
+    def fmt(s):
+        h = int(s // 3600)
+        m = int((s % 3600) // 60)
+        return f"{h}h{m:02d}m" if h else f"{m}m"
+
+    print(f"# screenloop reality — today ({start_of_day.strftime('%Y-%m-%d')})")
+    print()
+    print(f"Total: {fmt(total_secs)} | away: {fmt(away_secs)} | focus: {fmt(total_secs - away_secs)}")
+    print()
+    print("## By app")
+    for app, secs in sorted(by_app.items(), key=lambda x: -x[1]):
+        print(f"  {app}: {fmt(secs)}")
+    print()
+    print("## Top windows today")
+    win_counts = {}
+    for e in entries:
+        if e["win"] and e["app"] != "(away)":
+            win_counts[e["win"]] = win_counts.get(e["win"], 0) + 1
+    for win, n in sorted(win_counts.items(), key=lambda x: -x[1])[:5]:
+        print(f"  {win} ({n} segments)")
+    return 0
+
+
 def status():
     if not os.path.exists(LOG):
         print("no log yet")
@@ -433,6 +514,8 @@ def main(argv):
                 print("usage: screenloop audit [hours]")
                 return 1
         return audit(hours)
+    if cmd == "reality":
+        return reality()
     if cmd == "status":
         return status()
     if cmd == "prune":
@@ -444,7 +527,7 @@ def main(argv):
     if cmd == "run":
         run_loop()
         return 0
-    print("usage: screenloop [tick|audit [hours]|status|prune|install|uninstall|run]")
+    print("usage: screenloop [tick|audit [hours]|reality|status|prune|install|uninstall|run]")
     return 1
 
 
