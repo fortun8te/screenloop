@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+# screenloop — our own screenshot loop.
+# One short-lived Python process per tick. No long-lived daemon, no frames.
+# Logs the frontmost app only when it changes (one JSON line per segment).
+#
+# Subcommands:
+#   tick       one tick (called by launchd every N seconds)
+#   audit      print a time-breakdown report (hours: positional arg, default 72)
+#   install    install the launchd agent
+#   uninstall  remove the launchd agent
+#   status     show last tick + disk usage
+#   run        loop forever in the foreground (for testing)
+
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+TOOL = os.path.join(HOME, "Tools", "screenloop")
+CONFIG_PATH = os.path.join(TOOL, "config.json")
+DATA = os.path.join(HOME, "Library", "Application Support", "screenloop")
+LOG = os.path.join(DATA, "log.jsonl")
+LOCK = os.path.join(DATA, ".lock")
+PLIST = os.path.join(HOME, "Library", "LaunchAgents", "local.michael.screenloop.plist")
+
+DEFAULT_CONFIG = {
+    "cadence_seconds": 60,
+}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_PATH) as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            v = raw.get("cadence_seconds")
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 10:
+                cfg["cadence_seconds"] = v
+    except Exception:
+        pass
+    return cfg
+
+
+def now_local():
+    return datetime.now().astimezone()
+
+
+def now_iso():
+    return now_local().isoformat(timespec="seconds")
+
+
+def get_frontmost():
+    """Return the frontmost app's name, or None when unavailable."""
+    script = 'tell application "System Events"\n    set frontApp to name of first application process whose frontmost is true\nend tell\nreturn frontApp'
+    for attempt in range(2):
+        try:
+            out = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True, text=True, timeout=15,
+            ).stdout
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            out = ""
+        app = out.strip().splitlines()[0].strip() if out.strip() else ""
+        if app:
+            return app
+        if attempt == 0:
+            time.sleep(1)
+    return None
+
+
+def last_line():
+    """Return the last valid entry in the log without reading the whole file."""
+    try:
+        size = os.path.getsize(LOG)
+    except OSError:
+        return None
+    if size == 0:
+        return None
+    with open(LOG, "rb") as f:
+        f.seek(max(0, size - 16384))
+        chunk = f.read().decode("utf-8", errors="replace")
+    for line in reversed(chunk.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            ts = _parse_ts(obj.get("ts"))
+            app = obj.get("app")
+            if ts is not None and isinstance(app, str) and app.strip():
+                return obj
+    return None
+
+
+def append_log(entry):
+    os.makedirs(DATA, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def with_lock():
+    os.makedirs(DATA, exist_ok=True)
+    f = open(LOCK, "a")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def tick():
+    cfg = load_config()
+    app = get_frontmost()
+    if not app:
+        print("tick: no frontmost window (locked or hidden)")
+        return 1
+
+    lock = with_lock()
+    try:
+        last = last_line()
+        if last and last.get("app") == app:
+            print(f"tick: unchanged ({app})")
+            return 2
+        append_log({"ts": now_iso(), "app": app})
+        print(f"tick: {app}")
+        return 0
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+def _parse_ts(value):
+    try:
+        when = datetime.fromisoformat(str(value))
+        if when.tzinfo is None:
+            # pre-migration log lines were written as naive local timestamps
+            when = when.replace(tzinfo=datetime.now().astimezone().tzinfo)
+        return when
+    except Exception:
+        return None
+
+
+def audit(hours=72):
+    if not os.path.exists(LOG):
+        print("no log yet")
+        return 1
+
+    now = now_local()
+    cutoff = now.timestamp() - hours * 3600
+    entries = []
+    malformed = 0
+    with open(LOG) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                malformed += 1
+                continue
+            if not isinstance(obj, dict):
+                malformed += 1
+                continue
+            ts = _parse_ts(obj.get("ts"))
+            app = obj.get("app")
+            if ts is None or not (isinstance(app, str) and app.strip()):
+                malformed += 1
+                continue
+            if ts.timestamp() < cutoff:
+                continue
+            entries.append({"ts": ts, "app": app.strip()})
+
+    if not entries:
+        print("no log yet")
+        if malformed:
+            print(f"({malformed} malformed log lines were skipped)")
+        return 1
+
+    entries.sort(key=lambda e: e["ts"])
+    cadence = load_config()["cadence_seconds"]
+
+    by_app = {}
+    total_secs = 0.0
+    segments = 0
+    for i, e in enumerate(entries):
+        start = e["ts"]
+        end = entries[i + 1]["ts"] if i + 1 < len(entries) else now
+        if i + 1 == len(entries):
+            # final open segment: only count if recent; a stale/locked stretch
+            # is not honestly creditable
+            if (now - start).total_seconds() > 2 * cadence:
+                continue
+        if end <= start:
+            continue
+        secs = (end - start).total_seconds()
+        segments += 1
+        by_app[e["app"]] = by_app.get(e["app"], 0.0) + secs
+        total_secs += secs
+
+    def fmt(s):
+        h = int(s // 3600)
+        m = int((s % 3600) // 60)
+        return f"{h}h{m:02d}m" if h else f"{m}m"
+
+    print(f"# screenloop audit — last {hours}h")
+    print()
+    print(f"Total logged: **{fmt(total_secs)}** over {segments} segments "
+          f"across {len(by_app)} apps")
+    if malformed:
+        print(f"({malformed} malformed log lines were skipped)")
+    print()
+    print("## By app")
+    print()
+    print("| app | time | % |")
+    print("|-----|------|---|")
+    for app, secs in sorted(by_app.items(), key=lambda x: -x[1]):
+        pct = 100.0 * secs / total_secs if total_secs else 0.0
+        print(f"| {app} | {fmt(secs)} | {pct:.0f}% |")
+    last_ts = entries[-1]["ts"]
+    lag = (now - last_ts).total_seconds()
+    print()
+    print(f"Data as of {last_ts.isoformat(timespec='seconds')} "
+          f"({int(lag)}s ago)")
+    return 0
+
+
+def status():
+    if not os.path.exists(LOG):
+        print("no log yet")
+        return 0
+    size = os.path.getsize(LOG)
+    n = 0
+    with open(LOG) as f:
+        for line in f:
+            if line.strip():
+                n += 1
+    last = last_line()
+    print(f"log: {LOG}")
+    print(f"  lines: {n} | {size} bytes")
+    if last:
+        ts = _parse_ts(last.get("ts"))
+        print(f"  last entry: {json.dumps(last)}")
+        if ts:
+            print(f"  lag: {int((now_local() - ts).total_seconds())}s ago")
+    else:
+        print("  last entry: none")
+    return 0
+
+
+def render_plist():
+    cfg = load_config()
+    cadence = cfg["cadence_seconds"]
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.michael.screenloop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{os.path.realpath(__file__)}</string>
+        <string>tick</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>{cadence}</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+'''
+
+
+def install():
+    cadence = load_config()["cadence_seconds"]
+    if not isinstance(cadence, int) or cadence < 10:
+        print("cadence_seconds must be an integer >= 10 in", CONFIG_PATH)
+        return 1
+    os.makedirs(DATA, exist_ok=True)
+    os.makedirs(os.path.dirname(PLIST), exist_ok=True)
+    with open(PLIST, "w") as f:
+        f.write(render_plist())
+    subprocess.run(["launchctl", "unload", PLIST], capture_output=True)
+    r = subprocess.run(["launchctl", "load", "-w", PLIST], capture_output=True, text=True)
+    if r.returncode != 0:
+        print("install failed:", r.stderr.strip() or r.stdout.strip() or "launchctl load failed")
+        return 1
+    print("installed:", PLIST)
+    return 0
+
+
+def uninstall():
+    r = subprocess.run(["launchctl", "unload", "-w", PLIST], capture_output=True, text=True)
+    if os.path.exists(PLIST):
+        os.remove(PLIST)
+    if r.returncode != 0:
+        print("unload reported an error:", r.stderr.strip() or r.stdout.strip())
+    print("uninstalled")
+    return 0
+
+
+def run_loop():
+    cfg = load_config()
+    print(f"screenloop foreground loop: tick every {cfg['cadence_seconds']}s (Ctrl-C to stop)")
+    try:
+        while True:
+            tick()
+            time.sleep(cfg["cadence_seconds"])
+    except KeyboardInterrupt:
+        print("\nbye")
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__)
+        return 1
+    cmd, args = argv[1], argv[2:]
+    if cmd == "tick":
+        return tick()
+    if cmd == "audit":
+        hours = 72
+        if args:
+            try:
+                hours = int(args[0])
+                if hours < 1:
+                    raise ValueError
+            except ValueError:
+                print("usage: screenloop audit [hours]")
+                return 1
+        return audit(hours)
+    if cmd == "status":
+        return status()
+    if cmd == "install":
+        return install()
+    if cmd == "uninstall":
+        return uninstall()
+    if cmd == "run":
+        run_loop()
+        return 0
+    print("usage: screenloop [tick|audit [hours]|status|install|uninstall|run]")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
