@@ -38,6 +38,7 @@ time, which is the part ActivityWatch logs too.
 ./screenloop tick           # one tick (what launchd runs)
 ./screenloop audit 72       # time breakdown, last 72 hours
 ./screenloop reality        # compact "what happened today" for the agent / SuperApp
+./screenloop compact        # merge consecutive same-app segments (storage win)
 ./screenloop status         # last tick, disk usage
 ./screenloop prune          # drop entries older than retention_days
 ./screenloop install        # load the launchd agent

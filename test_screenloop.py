@@ -436,6 +436,25 @@ def t_tick_window_title():
         assert logged[0]["win"] == "GitHub - repo"
 
 
+
+@test("compact: merges consecutive same-app segments, keeps first timestamp")
+def t_compact():
+    with tempfile.TemporaryDirectory(prefix="sl-test-") as td:
+        mod = load_module(td)
+        with open(mod.LOG, "w") as f:
+            f.write(json.dumps({"ts": "2026-12-03T10:00:00+01:00", "app": "Safari", "win": "A"}) + "\n")
+            f.write(json.dumps({"ts": "2026-12-03T10:01:00+01:00", "app": "Safari", "win": "A"}) + "\n")
+            f.write(json.dumps({"ts": "2026-12-03T10:02:00+01:00", "app": "Notes", "win": "B"}) + "\n")
+            f.write(json.dumps({"ts": "2026-12-03T10:03:00+01:00", "app": "Safari", "win": "A"}) + "\n")
+        rc = mod.compact()
+        assert rc == 0
+        with open(mod.LOG) as f:
+            kept = [json.loads(l) for l in f if l.strip()]
+        assert len(kept) == 3
+        assert kept[0]["ts"] == "2026-12-03T10:00:00+01:00"
+        assert kept[0]["app"] == "Safari"
+
+
 def main():
     passed = 0
     failures = 0

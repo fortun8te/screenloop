@@ -215,15 +215,21 @@ def prune(cfg=None):
 
 def tick():
     cfg = load_config()
-    app, win = get_frontmost()
     idle = idle_seconds()
     away = False
-    if not app or (idle is not None and idle > cfg["away_seconds"]):
+    app, win = None, ""
+    if idle is not None and idle > cfg["away_seconds"]:
+        # keyboard/mouse idle: skip the osascript call entirely
+        away = True
+    else:
+        app, win = get_frontmost()
+        if not app:
+            away = True
+    if away:
         # locked screen / no frontmost window / keyboard-mouse idle:
         # still track the away stretch
         app = "(away)"
         win = ""
-        away = True
 
     lock = with_lock()
     try:
@@ -336,6 +342,48 @@ def audit(hours=72):
     print()
     print(f"Data as of {last_ts.isoformat(timespec='seconds')} "
           f"({int(lag)}s ago)")
+    return 0
+
+
+def compact():
+    """Merge consecutive same-app segments (and away stretches) into one line."""
+    if not os.path.exists(LOG):
+        print("no log yet")
+        return 1
+    entries = []
+    with open(LOG) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                ts = _parse_ts(obj.get("ts")) if isinstance(obj, dict) else None
+                app = obj.get("app") if isinstance(obj, dict) else None
+                win = obj.get("win", "") if isinstance(obj, dict) else ""
+            except Exception:
+                ts, app, win = None, None, ""
+            if ts is None or not (isinstance(app, str) and app.strip()):
+                continue
+            entries.append({"ts": ts, "app": app.strip(), "win": (win or "").strip()})
+    if not entries:
+        print("no log yet")
+        return 1
+    entries.sort(key=lambda e: e["ts"])
+    merged = []
+    for e in entries:
+        if merged and merged[-1]["app"] == e["app"] and merged[-1]["win"] == e["win"]:
+            continue  # keep the first (earliest) timestamp of the stretch
+        merged.append(e)
+    tmp = LOG + ".tmp"
+    with open(tmp, "w") as f:
+        for e in merged:
+            entry = {"ts": e["ts"].isoformat(timespec="seconds"), "app": e["app"]}
+            if e["win"]:
+                entry["win"] = e["win"]
+            f.write(json.dumps(entry) + "\n")
+    os.replace(tmp, LOG)
+    print(f"compacted {len(entries)} -> {len(merged)} segments")
     return 0
 
 
@@ -516,6 +564,8 @@ def main(argv):
         return audit(hours)
     if cmd == "reality":
         return reality()
+    if cmd == "compact":
+        return compact()
     if cmd == "status":
         return status()
     if cmd == "prune":
@@ -527,7 +577,7 @@ def main(argv):
     if cmd == "run":
         run_loop()
         return 0
-    print("usage: screenloop [tick|audit [hours]|reality|status|prune|install|uninstall|run]")
+    print("usage: screenloop [tick|audit [hours]|reality|compact|status|prune|install|uninstall|run]")
     return 1
 
 
