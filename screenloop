@@ -59,8 +59,18 @@ def now_iso():
 
 
 def get_frontmost():
-    """Return the frontmost app's name, or None when unavailable."""
-    script = 'tell application "System Events"\n    set frontApp to name of first application process whose frontmost is true\nend tell\nreturn frontApp'
+    """Return (app, window_title) for the frontmost app, or (None, None)."""
+    script = (
+        'tell application "System Events"\n'
+        '    set frontApp to name of first application process whose frontmost is true\n'
+        '    try\n'
+        '        set winTitle to name of window 1 of process frontApp\n'
+        '        return frontApp & " | " & winTitle\n'
+        '    on error\n'
+        '        return frontApp\n'
+        '    end try\n'
+        'end tell'
+    )
     for attempt in range(2):
         try:
             out = subprocess.run(
@@ -69,11 +79,29 @@ def get_frontmost():
             ).stdout
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             out = ""
-        app = out.strip().splitlines()[0].strip() if out.strip() else ""
-        if app:
-            return app
+        line = out.strip().splitlines()[0].strip() if out.strip() else ""
+        if line:
+            if " | " in line:
+                app, win = line.split(" | ", 1)
+                return app.strip(), win.strip()
+            return line, ""
         if attempt == 0:
             time.sleep(1)
+    return None, None
+
+
+def idle_seconds():
+    """Seconds since the last keyboard/mouse event, or None if unavailable."""
+    try:
+        out = subprocess.run(
+            ["ioreg", "-c", "IOHIDSystem"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        for line in out.splitlines():
+            if "HIDIdleTime" in line:
+                return int(line.split("=")[-1].strip().rstrip(")")) / 1e9
+    except Exception:
+        pass
     return None
 
 
@@ -176,21 +204,27 @@ def prune(cfg=None):
 
 def tick():
     cfg = load_config()
-    app = get_frontmost()
+    app, win = get_frontmost()
+    idle = idle_seconds()
     away = False
-    if not app:
-        # locked screen / no frontmost window: still track the away stretch
+    if not app or (idle is not None and idle > 50):
+        # locked screen / no frontmost window / keyboard-mouse idle:
+        # still track the away stretch
         app = "(away)"
+        win = ""
         away = True
 
     lock = with_lock()
     try:
         last = last_line()
-        if last and last.get("app") == app:
+        if last and last.get("app") == app and last.get("win", "") == win:
             print(f"tick: unchanged ({app})")
             return 2
-        append_log({"ts": now_iso(), "app": app})
-        print(f"tick: {app}" + (" (away)" if away else ""))
+        entry = {"ts": now_iso(), "app": app}
+        if win:
+            entry["win"] = win
+        append_log(entry)
+        print(f"tick: {app}" + (f" | {win}" if win else "") + (" (away)" if away else ""))
         maybe_prune(cfg)
         return 0
     finally:

@@ -7,9 +7,12 @@ Our own screenshot loop. Tiny, local, no daemon.
 - Every `cadence_seconds` (default 60), one short-lived Python process asks
   the Mac which app is frontmost.
 - Only when the app **changes** is a line written to
-  `log.jsonl` (`{ts, app}` — ~100 bytes per line). Nothing else is stored.
-- When the screen is locked or no frontmost window is visible, the tick logs
-  an `(away)` segment instead of bailing, so away stretches are tracked too.
+  `log.jsonl` (`{ts, app, win}` — ~100 bytes per line). Nothing else is stored.
+- Window-level detail: the frontmost window's title is captured when the app
+  exposes it (best effort; some apps hide it).
+- When the screen is locked, no frontmost window is visible, or the keyboard
+  and mouse have been idle for more than 50 seconds, the tick logs an
+  `(away)` segment instead of bailing, so away stretches are tracked too.
 - Entries older than `retention_days` (default 30) are auto-pruned once the
   log grows past 64 KB (and on `./screenloop prune`).
 - `./screenloop audit 72` prints a weekly "where did your time go" breakdown

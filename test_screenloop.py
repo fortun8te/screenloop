@@ -229,7 +229,7 @@ def t_audit_missing_log():
 def t_tick_unchanged():
     with tempfile.TemporaryDirectory(prefix="sl-test-") as td:
         mod = load_module(td)
-        mod.get_frontmost = lambda: "Safari"
+        mod.get_frontmost = lambda: ("Safari", "")
         rc, out1 = run_tick(mod)
         assert rc == 0, f"first tick should log, got {rc}"
         rc, out2 = run_tick(mod)
@@ -244,7 +244,7 @@ def t_tick_unchanged():
 def t_tick_no_frontmost():
     with tempfile.TemporaryDirectory(prefix="sl-test-") as td:
         mod = load_module(td)
-        mod.get_frontmost = lambda: None
+        mod.get_frontmost = lambda: (None, None)
         rc, out = run_tick(mod)
         assert rc == 0, f"away tick should log, got {rc}"
         assert "away" in out.lower()
@@ -407,6 +407,33 @@ def t_config_retention():
             json.dump({"cadence_seconds": 60, "retention_days": 0}, f)
         cfg = mod.load_config()
         assert cfg["retention_days"] == 30
+
+
+
+@test("tick: idle > 50s logs (away) even with a frontmost app")
+def t_tick_idle_away():
+    with tempfile.TemporaryDirectory(prefix="sl-test-") as td:
+        mod = load_module(td)
+        mod.get_frontmost = lambda: ("Safari", "")
+        mod.idle_seconds = lambda: 120.0
+        rc, out = run_tick(mod)
+        assert rc == 0
+        with open(mod.LOG) as f:
+            logged = [json.loads(l) for l in f if l.strip()]
+        assert logged[0]["app"] == "(away)"
+
+
+@test("tick: logs window title when available")
+def t_tick_window_title():
+    with tempfile.TemporaryDirectory(prefix="sl-test-") as td:
+        mod = load_module(td)
+        mod.get_frontmost = lambda: ("Safari", "GitHub - repo")
+        mod.idle_seconds = lambda: 0.0
+        rc, out = run_tick(mod)
+        assert rc == 0
+        with open(mod.LOG) as f:
+            logged = [json.loads(l) for l in f if l.strip()]
+        assert logged[0]["win"] == "GitHub - repo"
 
 
 def main():
