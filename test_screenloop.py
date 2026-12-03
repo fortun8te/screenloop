@@ -240,15 +240,21 @@ def t_tick_unchanged():
         assert len(logged) == 1, f"second tick must not append a line, got {len(logged)}"
 
 
-@test("tick: no frontmost window returns 1 and appends nothing")
+@test("tick: no frontmost window logs an (away) segment")
 def t_tick_no_frontmost():
     with tempfile.TemporaryDirectory(prefix="sl-test-") as td:
         mod = load_module(td)
         mod.get_frontmost = lambda: None
         rc, out = run_tick(mod)
-        assert rc == 1
-        assert "no frontmost" in out.lower()
-        assert not os.path.exists(mod.LOG)
+        assert rc == 0, f"away tick should log, got {rc}"
+        assert "away" in out.lower()
+        with open(mod.LOG) as f:
+            logged = [json.loads(l) for l in f if l.strip()]
+        assert len(logged) == 1
+        assert logged[0]["app"] == "(away)"
+        # second away tick is unchanged
+        rc, out = run_tick(mod)
+        assert rc == 2
 
 
 @test("append_log/last_line: round trip across processes")
@@ -368,6 +374,40 @@ def t_now_iso():
 
 
 # ---------------------------------------------------------------- runner
+
+@test("prune: drops entries older than retention, keeps recent")
+def t_prune_retention():
+    with tempfile.TemporaryDirectory(prefix="sl-test-") as td:
+        mod = load_module(td)
+        mod.CONFIG_PATH = os.path.join(td, "config.json")
+        with open(mod.CONFIG_PATH, "w") as f:
+            json.dump({"cadence_seconds": 60, "retention_days": 30}, f)
+        old = (datetime.now().astimezone() - timedelta(days=45)).isoformat(timespec="seconds")
+        recent = (datetime.now().astimezone() - timedelta(days=2)).isoformat(timespec="seconds")
+        with open(mod.LOG, "w") as f:
+            f.write(json.dumps({"ts": old, "app": "Safari"}) + "\n")
+            f.write(json.dumps({"ts": recent, "app": "Notes"}) + "\n")
+        rc = mod.prune()
+        assert rc == 0
+        with open(mod.LOG) as f:
+            kept = [json.loads(l) for l in f if l.strip()]
+        assert len(kept) == 1
+        assert kept[0]["app"] == "Notes"
+
+
+@test("config: retention_days is loaded and validated")
+def t_config_retention():
+    with tempfile.TemporaryDirectory(prefix="sl-test-") as td:
+        mod = load_module(td)
+        with open(mod.CONFIG_PATH, "w") as f:
+            json.dump({"cadence_seconds": 60, "retention_days": 7}, f)
+        cfg = mod.load_config()
+        assert cfg["retention_days"] == 7
+        with open(mod.CONFIG_PATH, "w") as f:
+            json.dump({"cadence_seconds": 60, "retention_days": 0}, f)
+        cfg = mod.load_config()
+        assert cfg["retention_days"] == 30
+
 
 def main():
     passed = 0

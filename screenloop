@@ -29,6 +29,7 @@ PLIST = os.path.join(HOME, "Library", "LaunchAgents", "local.michael.screenloop.
 
 DEFAULT_CONFIG = {
     "cadence_seconds": 60,
+    "retention_days": 30,
 }
 
 
@@ -41,6 +42,9 @@ def load_config():
             v = raw.get("cadence_seconds")
             if isinstance(v, int) and not isinstance(v, bool) and v >= 10:
                 cfg["cadence_seconds"] = v
+            r = raw.get("retention_days")
+            if isinstance(r, int) and not isinstance(r, bool) and r >= 1:
+                cfg["retention_days"] = r
     except Exception:
         pass
     return cfg
@@ -113,12 +117,71 @@ def with_lock():
     return f
 
 
+def maybe_prune(cfg):
+    """Drop entries older than retention_days once the log grows past a threshold."""
+    try:
+        if os.path.getsize(LOG) < 65536:
+            return
+        cutoff = now_local().timestamp() - cfg["retention_days"] * 86400
+        kept = []
+        with open(LOG) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    ts = _parse_ts(obj.get("ts")) if isinstance(obj, dict) else None
+                except Exception:
+                    ts = None
+                if ts is not None and ts.timestamp() >= cutoff:
+                    kept.append(json.dumps({"ts": obj.get("ts"), "app": obj.get("app")}))
+        tmp = LOG + ".tmp"
+        with open(tmp, "w") as f:
+            for line in kept:
+                f.write(line + "\n")
+        os.replace(tmp, LOG)
+    except Exception:
+        pass
+
+
+def prune(cfg=None):
+    cfg = cfg or load_config()
+    cutoff = now_local().timestamp() - cfg["retention_days"] * 86400
+    kept = []
+    dropped = 0
+    if os.path.exists(LOG):
+        with open(LOG) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    ts = _parse_ts(obj.get("ts")) if isinstance(obj, dict) else None
+                except Exception:
+                    ts = None
+                if ts is not None and ts.timestamp() >= cutoff:
+                    kept.append(json.dumps({"ts": obj.get("ts"), "app": obj.get("app")}))
+                else:
+                    dropped += 1
+        tmp = LOG + ".tmp"
+        with open(tmp, "w") as f:
+            for line in kept:
+                f.write(line + "\n")
+        os.replace(tmp, LOG)
+    print(f"pruned {dropped} old entries (kept {len(kept)}, retention {cfg['retention_days']}d)")
+    return 0
+
+
 def tick():
     cfg = load_config()
     app = get_frontmost()
+    away = False
     if not app:
-        print("tick: no frontmost window (locked or hidden)")
-        return 1
+        # locked screen / no frontmost window: still track the away stretch
+        app = "(away)"
+        away = True
 
     lock = with_lock()
     try:
@@ -127,7 +190,8 @@ def tick():
             print(f"tick: unchanged ({app})")
             return 2
         append_log({"ts": now_iso(), "app": app})
-        print(f"tick: {app}")
+        print(f"tick: {app}" + (" (away)" if away else ""))
+        maybe_prune(cfg)
         return 0
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
@@ -337,6 +401,8 @@ def main(argv):
         return audit(hours)
     if cmd == "status":
         return status()
+    if cmd == "prune":
+        return prune()
     if cmd == "install":
         return install()
     if cmd == "uninstall":
@@ -344,7 +410,7 @@ def main(argv):
     if cmd == "run":
         run_loop()
         return 0
-    print("usage: screenloop [tick|audit [hours]|status|install|uninstall|run]")
+    print("usage: screenloop [tick|audit [hours]|status|prune|install|uninstall|run]")
     return 1
 
 
